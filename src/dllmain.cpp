@@ -158,8 +158,140 @@ void LogLine(const char* fmt, ...) {
 }
 
 uintptr_t g_vtMeat = 0;
-float g_snap[0x100]{};
+uintptr_t g_vtGMeat = 0;
+float g_snap[0x200]{};
 bool g_hasSnap = false;
+
+void ScanObjectDiff(const char* label, uintptr_t vtable, float* snap, bool& hasSnap) {
+    if (!vtable) {
+        LogLine("[smb-coop] No %s vtable.\n", label);
+        return;
+    }
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    auto addr = reinterpret_cast<uintptr_t>(si.lpMinimumApplicationAddress);
+    auto maxAddr = reinterpret_cast<uintptr_t>(si.lpMaximumApplicationAddress);
+
+    uintptr_t bestObj = 0;
+    MEMORY_BASIC_INFORMATION mbi{};
+    while (addr < maxAddr && VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi))) {
+        if (mbi.State == MEM_COMMIT && (mbi.Protect & PAGE_READWRITE) && !(mbi.Protect & PAGE_GUARD)) {
+            auto base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+            for (size_t off = 0; off + 0x800 <= mbi.RegionSize; off += 4) {
+                if (*reinterpret_cast<const uintptr_t*>(base + off) == vtable) {
+                    bestObj = base + off;
+                }
+            }
+        }
+        addr = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+    }
+
+    if (!bestObj) {
+        LogLine("[smb-coop] No %s instance found.\n", label);
+        hasSnap = false;
+        return;
+    }
+
+    if (!hasSnap) {
+        for (size_t i = 0; i < 0x200; ++i) {
+            snap[i] = *reinterpret_cast<const float*>(bestObj + i * 4);
+        }
+        hasSnap = true;
+        LogLine("[smb-coop] %s snapshot @ 0x%08X.\n", label, static_cast<unsigned>(bestObj));
+        return;
+    }
+
+    LogLine("[smb-coop] %s diff @ 0x%08X:\n", label, static_cast<unsigned>(bestObj));
+    for (size_t i = 1; i < 0x200; ++i) {
+        float cur = *reinterpret_cast<const float*>(bestObj + i * 4);
+        if (std::isfinite(cur) && std::isfinite(snap[i]) &&
+            std::fabs(cur - snap[i]) > 0.05f && std::fabs(cur) < 50000.0f) {
+            LogLine("  +0x%03X: %.3f -> %.3f\n", static_cast<unsigned>(i * 4), snap[i], cur);
+            snap[i] = cur;
+        }
+    }
+}
+
+float g_snapG[0x200]{};
+bool g_hasSnapG = false;
+
+struct SubSnap {
+    size_t ptrOff;
+    float vals[32];
+};
+SubSnap g_subSnaps[64]{};
+int g_subCount = 0;
+
+bool IsReadablePtr(uintptr_t p) {
+    if (p < 0x00400000 || (p & 3) != 0) return false;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(reinterpret_cast<LPCVOID>(p), &mbi, sizeof(mbi))) return false;
+    return mbi.State == MEM_COMMIT &&
+           (mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE)) &&
+           !(mbi.Protect & PAGE_GUARD) &&
+           (p + 0x80 <= reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize);
+}
+
+void ScanForMeatBoy(uintptr_t vtable) {
+    ScanObjectDiff("DefaultMeatBoy", vtable, g_snap, g_hasSnap);
+    ScanObjectDiff("GSuperMeatBoy", g_vtGMeat, g_snapG, g_hasSnapG);
+
+    // Also diff sub-objects pointed to by DefaultMeatBoy (+0x04..+0x200)
+    if (!vtable) return;
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    auto addr = reinterpret_cast<uintptr_t>(si.lpMinimumApplicationAddress);
+    auto maxAddr = reinterpret_cast<uintptr_t>(si.lpMaximumApplicationAddress);
+    uintptr_t bestObj = 0;
+    MEMORY_BASIC_INFORMATION mbi{};
+    while (addr < maxAddr && VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi))) {
+        if (mbi.State == MEM_COMMIT && (mbi.Protect & PAGE_READWRITE) && !(mbi.Protect & PAGE_GUARD)) {
+            auto base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+            for (size_t off = 0; off + 0x200 <= mbi.RegionSize; off += 4) {
+                if (*reinterpret_cast<const uintptr_t*>(base + off) == vtable) {
+                    bestObj = base + off;
+                }
+            }
+        }
+        addr = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+    }
+    if (!bestObj) return;
+
+    __try {
+        if (g_subCount == 0) {
+            for (size_t off = 4; off < 0x200 && g_subCount < 64; off += 4) {
+                uintptr_t p = *reinterpret_cast<const uintptr_t*>(bestObj + off);
+                if (IsReadablePtr(p)) {
+                    g_subSnaps[g_subCount].ptrOff = off;
+                    for (int j = 0; j < 32; ++j) {
+                        g_subSnaps[g_subCount].vals[j] = *reinterpret_cast<const float*>(p + j * 4);
+                    }
+                    ++g_subCount;
+                }
+            }
+            LogLine("[smb-coop] Sub-object snapshots saved: %d\n", g_subCount);
+        } else {
+            LogLine("[smb-coop] Sub-object diffs:\n");
+            for (int s = 0; s < g_subCount; ++s) {
+                uintptr_t p = *reinterpret_cast<const uintptr_t*>(bestObj + g_subSnaps[s].ptrOff);
+                if (!IsReadablePtr(p)) continue;
+                for (int j = 0; j < 32; ++j) {
+                    float cur = *reinterpret_cast<const float*>(p + j * 4);
+                    float old = g_subSnaps[s].vals[j];
+                    if (std::isfinite(cur) && std::isfinite(old) &&
+                        std::fabs(cur - old) > 0.05f && std::fabs(cur) < 50000.0f) {
+                        LogLine("  [+0x%03X]+0x%02X: %.3f -> %.3f\n",
+                                static_cast<unsigned>(g_subSnaps[s].ptrOff),
+                                static_cast<unsigned>(j * 4), old, cur);
+                        g_subSnaps[s].vals[j] = cur;
+                    }
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        LogLine("[smb-coop] Skipped unreadable pointer during scan.\n");
+    }
+}
 
 SOCKET g_udpSock = INVALID_SOCKET;
 sockaddr_in g_peerAddr{};
@@ -202,57 +334,6 @@ void InitUdp() {
             ntohs(local.sin_port), peerPort);
 }
 
-void ScanForMeatBoy(uintptr_t vtable) {
-    if (!vtable) {
-        LogLine("[smb-coop] No DefaultMeatBoy vtable.\n");
-        return;
-    }
-    SYSTEM_INFO si{};
-    GetSystemInfo(&si);
-    auto addr = reinterpret_cast<uintptr_t>(si.lpMinimumApplicationAddress);
-    auto maxAddr = reinterpret_cast<uintptr_t>(si.lpMaximumApplicationAddress);
-
-    uintptr_t bestObj = 0;
-    MEMORY_BASIC_INFORMATION mbi{};
-    while (addr < maxAddr && VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi))) {
-        if (mbi.State == MEM_COMMIT && (mbi.Protect & PAGE_READWRITE) && !(mbi.Protect & PAGE_GUARD)) {
-            auto base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
-            for (size_t off = 0; off + 0x400 <= mbi.RegionSize; off += 4) {
-                if (*reinterpret_cast<const uintptr_t*>(base + off) == vtable) {
-                    bestObj = base + off;
-                }
-            }
-        }
-        addr = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-    }
-
-    if (!bestObj) {
-        LogLine("[smb-coop] No DefaultMeatBoy instance found.\n");
-        g_hasSnap = false;
-        return;
-    }
-
-    if (!g_hasSnap) {
-        for (size_t i = 0; i < 0x100; ++i) {
-            g_snap[i] = *reinterpret_cast<const float*>(bestObj + i * 4);
-        }
-        g_hasSnap = true;
-        LogLine("[smb-coop] Snapshot saved @ 0x%08X. Move Meat Boy and press F1 again.\n",
-                static_cast<unsigned>(bestObj));
-        return;
-    }
-
-    LogLine("[smb-coop] Diff @ 0x%08X:\n", static_cast<unsigned>(bestObj));
-    for (size_t i = 1; i < 0x100; ++i) {
-        float cur = *reinterpret_cast<const float*>(bestObj + i * 4);
-        if (std::isfinite(cur) && std::isfinite(g_snap[i]) &&
-            std::fabs(cur - g_snap[i]) > 0.01f && std::fabs(cur) < 50000.0f) {
-            LogLine("  +0x%03X: %.3f -> %.3f\n", static_cast<unsigned>(i * 4), g_snap[i], cur);
-            g_snap[i] = cur;
-        }
-    }
-}
-
 DWORD WINAPI InitThread(LPVOID) {
     AllocConsole();
     FILE* f = nullptr;
@@ -264,9 +345,11 @@ DWORD WINAPI InitThread(LPVOID) {
         std::printf("[smb-coop] Failed to install EndScene hook.\n");
     }
     g_vtMeat = FindRttiVtable(".?AVDefaultMeatBoy@SMB_1@@");
+    g_vtGMeat = FindRttiVtable(".?AVGSuperMeatBoy@SMB_1@@");
     uintptr_t vtGame = FindRttiVtable(".?AVGame@SMB_1@@");
-    std::printf("[smb-coop] DefaultMeatBoy vtable: 0x%08X\n", static_cast<unsigned>(g_vtMeat));
-    std::printf("[smb-coop] Game vtable:           0x%08X\n", static_cast<unsigned>(vtGame));
+    LogLine("[smb-coop] DefaultMeatBoy vtable: 0x%08X\n", static_cast<unsigned>(g_vtMeat));
+    LogLine("[smb-coop] GSuperMeatBoy vtable:  0x%08X\n", static_cast<unsigned>(g_vtGMeat));
+    LogLine("[smb-coop] Game vtable:           0x%08X\n", static_cast<unsigned>(vtGame));
     LogLine("[smb-coop] Press F1 inside a level to scan for player coords.\n");
     InitUdp();
 

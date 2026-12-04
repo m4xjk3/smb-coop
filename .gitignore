@@ -1,0 +1,21 @@
+# Build artifacts
+build/
+out/
+*.dll
+*.exe
+*.pdb
+*.lib
+*.exp
+*.obj
+
+# Never commit Super Meat Boy game files
+gamedata.dat
+gameaudio.dat
+locdb.txt
+steam_api.dll
+steam_appid.txt
+buttonmap.cfg*
+Levels/
+Prerequisites/
+resources/
+UserData/

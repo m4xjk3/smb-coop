@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <vector>
 
 namespace {
 HMODULE g_realD3D9 = nullptr;
@@ -215,6 +216,63 @@ void ScanObjectDiff(const char* label, uintptr_t vtable, float* snap, bool& hasS
 float g_snapG[0x200]{};
 bool g_hasSnapG = false;
 
+struct FloatCand {
+    uintptr_t addr;
+    float val;
+};
+std::vector<FloatCand> g_cands;
+
+void FloatScanReset() {
+    g_cands.clear();
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    auto addr = reinterpret_cast<uintptr_t>(si.lpMinimumApplicationAddress);
+    auto maxAddr = reinterpret_cast<uintptr_t>(si.lpMaximumApplicationAddress);
+    MEMORY_BASIC_INFORMATION mbi{};
+    while (addr < maxAddr && VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi))) {
+        if (mbi.State == MEM_COMMIT && (mbi.Protect & PAGE_READWRITE) &&
+            !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) && mbi.RegionSize <= 32 * 1024 * 1024) {
+            auto base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+            __try {
+                for (size_t off = 0; off + 4 <= mbi.RegionSize; off += 4) {
+                    float v = *reinterpret_cast<const float*>(base + off);
+                    if (std::isfinite(v) && std::fabs(v) > 0.01f && std::fabs(v) < 10000.0f) {
+                        g_cands.push_back({base + off, v});
+                    }
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        }
+        addr = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+    }
+    LogLine("[smb-coop] F1: %zu float candidates.\n", g_cands.size());
+}
+
+void FloatScanFilter(bool wantIncreased) {
+    if (g_cands.empty()) {
+        LogLine("[smb-coop] Press F1 first.\n");
+        return;
+    }
+    std::vector<FloatCand> next;
+    next.reserve(g_cands.size() / 4 + 1);
+    for (const auto& c : g_cands) {
+        __try {
+            float cur = *reinterpret_cast<const float*>(c.addr);
+            if (std::isfinite(cur) && std::fabs(cur) < 10000.0f) {
+                if ((wantIncreased && cur > c.val + 0.5f) || (!wantIncreased && cur < c.val - 0.5f)) {
+                    next.push_back({c.addr, cur});
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+    g_cands.swap(next);
+    LogLine("[smb-coop] %s: %zu candidates left.\n",
+            wantIncreased ? "F2 (increased)" : "F3 (decreased)", g_cands.size());
+    if (g_cands.size() <= 30) {
+        for (const auto& c : g_cands) {
+            LogLine("  0x%08X = %.3f\n", static_cast<unsigned>(c.addr), c.val);
+        }
+    }
+}
 struct SubSnap {
     size_t ptrOff;
     float vals[32];
@@ -256,6 +314,12 @@ void ScanForMeatBoy(uintptr_t vtable) {
         addr = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
     }
     if (!bestObj) return;
+
+    static uintptr_t lastSubObj = 0;
+    if (lastSubObj != bestObj) {
+        g_subCount = 0;
+        lastSubObj = bestObj;
+    }
 
     __try {
         if (g_subCount == 0) {
@@ -350,13 +414,13 @@ DWORD WINAPI InitThread(LPVOID) {
     LogLine("[smb-coop] DefaultMeatBoy vtable: 0x%08X\n", static_cast<unsigned>(g_vtMeat));
     LogLine("[smb-coop] GSuperMeatBoy vtable:  0x%08X\n", static_cast<unsigned>(g_vtGMeat));
     LogLine("[smb-coop] Game vtable:           0x%08X\n", static_cast<unsigned>(vtGame));
-    LogLine("[smb-coop] Press F1 inside a level to scan for player coords.\n");
+    LogLine("[smb-coop] Controls: F1=reset scan, F2=increased (moved right), F3=decreased (moved left).\n");
     InitUdp();
 
     while (true) {
-        if (GetAsyncKeyState(VK_F1) & 1) {
-            ScanForMeatBoy(g_vtMeat);
-        }
+        if (GetAsyncKeyState(VK_F1) & 1) FloatScanReset();
+        if (GetAsyncKeyState(VK_F2) & 1) FloatScanFilter(true);
+        if (GetAsyncKeyState(VK_F3) & 1) FloatScanFilter(false);
         if (g_udpSock != INVALID_SOCKET && g_hasPeer) {
             NetPacket pkt{0x534D4243, 120.0f, 120.0f};
             sendto(g_udpSock, reinterpret_cast<const char*>(&pkt), sizeof(pkt), 0,

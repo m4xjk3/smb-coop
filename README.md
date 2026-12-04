@@ -16,6 +16,12 @@ An experimental **online co-op** modification for **Super Meat Boy** (PC / Steam
 - `CMakeLists.txt` — CMake build configuration (32-bit / x86 target for `SuperMeatBoy.exe`).
 - `.gitignore` — Excludes all original game assets and build outputs.
 
+### Target Binary (`SuperMeatBoy.exe`)
+- **Architecture:** 32-bit x86 (`0x14C`)
+- **Graphics:** Direct3D 9 (`d3d9.dll`, `d3dx9_43.dll`)
+- **Input:** `DINPUT8.dll`, `XINPUT9_1_0.dll`
+- **Platform / Net:** `steam_api.dll`, `WS2_32.dll`
+
 ### Building (Windows, x86)
 1. Install **Visual Studio** (with C++ desktop workload) or **MinGW-w64 (i686)** + **CMake**.
 2. Configure and build for **Win32 (x86)**:
@@ -38,6 +44,12 @@ An experimental **online co-op** modification for **Super Meat Boy** (PC / Steam
 - `src/dllmain.cpp` — минимальная точка входа Win32 DLL (заготовка под хуки/прокси).
 - `CMakeLists.txt` — конфигурация сборки CMake (целевая архитектура x86 / Win32 под `SuperMeatBoy.exe`).
 - `.gitignore` — исключает все оригинальные файлы игры и артефакты сборки.
+
+### Целевой бинарник (`SuperMeatBoy.exe`)
+- **Архитектура:** 32-bit x86 (`0x14C`)
+- **Графика:** Direct3D 9 (`d3d9.dll`, `d3dx9_43.dll`)
+- **Ввод:** `DINPUT8.dll`, `XINPUT9_1_0.dll`
+- **Платформа / Сеть:** `steam_api.dll`, `WS2_32.dll`
 
 ### Сборка (Windows, x86)
 1. Установите **Visual Studio** (C++ для классических приложений) или **MinGW-w64 (i686)** + **CMake**.

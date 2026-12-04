@@ -1,6 +1,10 @@
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <d3d9.h>
+#include <cmath>
 #include <cstdio>
+#include <cstring>
 
 namespace {
 HMODULE g_realD3D9 = nullptr;
@@ -9,6 +13,46 @@ Direct3DCreate9Fn g_realDirect3DCreate9 = nullptr;
 
 using EndSceneFn = HRESULT(WINAPI*)(IDirect3DDevice9*);
 EndSceneFn g_origEndScene = nullptr;
+bool g_hasPeer = false;
+float g_peerX = 100.0f;
+float g_peerY = 100.0f;
+
+uintptr_t FindBytes(uintptr_t start, size_t size, const void* pattern, size_t len) {
+    const auto* base = reinterpret_cast<const unsigned char*>(start);
+    const auto* pat = reinterpret_cast<const unsigned char*>(pattern);
+    for (size_t i = 0; i + len <= size; ++i) {
+        if (std::memcmp(base + i, pat, len) == 0) {
+            return start + i;
+        }
+    }
+    return 0;
+}
+
+uintptr_t FindRttiVtable(const char* typeName) {
+    HMODULE exe = GetModuleHandleA(nullptr);
+    if (!exe) return 0;
+    auto base = reinterpret_cast<uintptr_t>(exe);
+    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
+    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+    size_t imgSize = nt->OptionalHeader.SizeOfImage;
+
+    uintptr_t strAddr = FindBytes(base, imgSize, typeName, std::strlen(typeName) + 1);
+    if (!strAddr) return 0;
+    uintptr_t typeDesc = strAddr - 8; // MSVC x86 TypeDescriptor::name is at +8
+
+    // Scan for RTTICompleteObjectLocator::pTypeDescriptor (at +12)
+    for (size_t i = 0; i + 20 <= imgSize; i += 4) {
+        auto* p = reinterpret_cast<const DWORD*>(base + i);
+        if (p[0] == 0 && p[3] == typeDesc) {
+            uintptr_t locator = base + i;
+            uintptr_t vtableMinus4 = FindBytes(base, imgSize, &locator, sizeof(locator));
+            if (vtableMinus4) {
+                return vtableMinus4 + 4;
+            }
+        }
+    }
+    return 0;
+}
 
 bool EnsureRealD3D9() {
     if (g_realD3D9) {
@@ -30,9 +74,12 @@ bool EnsureRealD3D9() {
 }
 
 HRESULT WINAPI HookedEndScene(IDirect3DDevice9* device) {
-    // Test overlay: green 24x24 square in top-left corner to verify render hook.
-    D3DRECT marker{20, 20, 44, 44};
-    device->Clear(1, &marker, D3DCLEAR_TARGET, D3DCOLOR_XRGB(0, 255, 128), 0.0f, 0);
+    if (g_hasPeer) {
+        int px = static_cast<int>(g_peerX);
+        int py = static_cast<int>(g_peerY);
+        D3DRECT partner{px, py, px + 24, py + 24};
+        device->Clear(1, &partner, D3DCLEAR_TARGET, D3DCOLOR_XRGB(0, 200, 255), 0.0f, 0);
+    }
     return g_origEndScene(device);
 }
 
@@ -84,6 +131,128 @@ bool InstallEndSceneHook() {
     return g_origEndScene != nullptr;
 }
 
+char g_logPath[MAX_PATH] = "smb_coop.log";
+
+void InitLogPath(HMODULE hModule) {
+    if (GetModuleFileNameA(hModule, g_logPath, MAX_PATH) > 0) {
+        char* slash = std::strrchr(g_logPath, '\\');
+        if (slash) {
+            std::strcpy(slash + 1, "smb_coop.log");
+        }
+    }
+}
+
+void LogLine(const char* fmt, ...) {
+    FILE* f = nullptr;
+    fopen_s(&f, g_logPath, "a");
+    va_list args;
+    va_start(args, fmt);
+    std::vprintf(fmt, args);
+    va_end(args);
+    if (f) {
+        va_start(args, fmt);
+        std::vfprintf(f, fmt, args);
+        va_end(args);
+        std::fclose(f);
+    }
+}
+
+uintptr_t g_vtMeat = 0;
+float g_snap[0x100]{};
+bool g_hasSnap = false;
+
+SOCKET g_udpSock = INVALID_SOCKET;
+sockaddr_in g_peerAddr{};
+
+struct NetPacket {
+    uint32_t magic;
+    float x;
+    float y;
+};
+
+void InitUdp() {
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return;
+    g_udpSock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (g_udpSock == INVALID_SOCKET) return;
+
+    u_long nonBlocking = 1;
+    ioctlsocket(g_udpSock, FIONBIO, &nonBlocking);
+
+    sockaddr_in local{};
+    local.sin_family = AF_INET;
+    local.sin_addr.s_addr = htonl(INADDR_ANY);
+    local.sin_port = htons(27015);
+    uint16_t peerPort = 27016;
+    if (bind(g_udpSock, reinterpret_cast<sockaddr*>(&local), sizeof(local)) != 0) {
+        local.sin_port = htons(27016);
+        peerPort = 27015;
+        if (bind(g_udpSock, reinterpret_cast<sockaddr*>(&local), sizeof(local)) != 0) {
+            closesocket(g_udpSock);
+            g_udpSock = INVALID_SOCKET;
+            return;
+        }
+    }
+
+    g_peerAddr.sin_family = AF_INET;
+    g_peerAddr.sin_port = htons(peerPort);
+    inet_pton(AF_INET, "127.0.0.1", &g_peerAddr.sin_addr);
+    g_hasPeer = true;
+    LogLine("[smb-coop] UDP ready: local=%u peer=127.0.0.1:%u\n",
+            ntohs(local.sin_port), peerPort);
+}
+
+void ScanForMeatBoy(uintptr_t vtable) {
+    if (!vtable) {
+        LogLine("[smb-coop] No DefaultMeatBoy vtable.\n");
+        return;
+    }
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    auto addr = reinterpret_cast<uintptr_t>(si.lpMinimumApplicationAddress);
+    auto maxAddr = reinterpret_cast<uintptr_t>(si.lpMaximumApplicationAddress);
+
+    uintptr_t bestObj = 0;
+    MEMORY_BASIC_INFORMATION mbi{};
+    while (addr < maxAddr && VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi))) {
+        if (mbi.State == MEM_COMMIT && (mbi.Protect & PAGE_READWRITE) && !(mbi.Protect & PAGE_GUARD)) {
+            auto base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+            for (size_t off = 0; off + 0x400 <= mbi.RegionSize; off += 4) {
+                if (*reinterpret_cast<const uintptr_t*>(base + off) == vtable) {
+                    bestObj = base + off;
+                }
+            }
+        }
+        addr = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+    }
+
+    if (!bestObj) {
+        LogLine("[smb-coop] No DefaultMeatBoy instance found.\n");
+        g_hasSnap = false;
+        return;
+    }
+
+    if (!g_hasSnap) {
+        for (size_t i = 0; i < 0x100; ++i) {
+            g_snap[i] = *reinterpret_cast<const float*>(bestObj + i * 4);
+        }
+        g_hasSnap = true;
+        LogLine("[smb-coop] Snapshot saved @ 0x%08X. Move Meat Boy and press F1 again.\n",
+                static_cast<unsigned>(bestObj));
+        return;
+    }
+
+    LogLine("[smb-coop] Diff @ 0x%08X:\n", static_cast<unsigned>(bestObj));
+    for (size_t i = 1; i < 0x100; ++i) {
+        float cur = *reinterpret_cast<const float*>(bestObj + i * 4);
+        if (std::isfinite(cur) && std::isfinite(g_snap[i]) &&
+            std::fabs(cur - g_snap[i]) > 0.01f && std::fabs(cur) < 50000.0f) {
+            LogLine("  +0x%03X: %.3f -> %.3f\n", static_cast<unsigned>(i * 4), g_snap[i], cur);
+            g_snap[i] = cur;
+        }
+    }
+}
+
 DWORD WINAPI InitThread(LPVOID) {
     AllocConsole();
     FILE* f = nullptr;
@@ -93,6 +262,34 @@ DWORD WINAPI InitThread(LPVOID) {
         std::printf("[smb-coop] EndScene hook installed.\n");
     } else {
         std::printf("[smb-coop] Failed to install EndScene hook.\n");
+    }
+    g_vtMeat = FindRttiVtable(".?AVDefaultMeatBoy@SMB_1@@");
+    uintptr_t vtGame = FindRttiVtable(".?AVGame@SMB_1@@");
+    std::printf("[smb-coop] DefaultMeatBoy vtable: 0x%08X\n", static_cast<unsigned>(g_vtMeat));
+    std::printf("[smb-coop] Game vtable:           0x%08X\n", static_cast<unsigned>(vtGame));
+    LogLine("[smb-coop] Press F1 inside a level to scan for player coords.\n");
+    InitUdp();
+
+    while (true) {
+        if (GetAsyncKeyState(VK_F1) & 1) {
+            ScanForMeatBoy(g_vtMeat);
+        }
+        if (g_udpSock != INVALID_SOCKET && g_hasPeer) {
+            NetPacket pkt{0x534D4243, 120.0f, 120.0f};
+            sendto(g_udpSock, reinterpret_cast<const char*>(&pkt), sizeof(pkt), 0,
+                   reinterpret_cast<sockaddr*>(&g_peerAddr), sizeof(g_peerAddr));
+            NetPacket in{};
+            sockaddr_in from{};
+            int fromLen = sizeof(from);
+            while (recvfrom(g_udpSock, reinterpret_cast<char*>(&in), sizeof(in), 0,
+                            reinterpret_cast<sockaddr*>(&from), &fromLen) == sizeof(in)) {
+                if (in.magic == 0x534D4243) {
+                    g_peerX = in.x;
+                    g_peerY = in.y;
+                }
+            }
+        }
+        Sleep(16);
     }
     return 0;
 }
@@ -108,6 +305,7 @@ extern "C" IDirect3D9* WINAPI ProxyDirect3DCreate9(UINT sdkVersion) {
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hModule);
+        InitLogPath(hModule);
         HANDLE thread = CreateThread(nullptr, 0, InitThread, nullptr, 0, nullptr);
         if (thread) {
             CloseHandle(thread);
